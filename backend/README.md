@@ -1,13 +1,14 @@
 # 后端骨架（第 1 阶：地基与指标口径基线）
 
-FastAPI + SQLAlchemy 2.x + PostgreSQL 的最小可运行骨架，只做三件事：服务能起、健康检查可用、数据库连得上并完成首次迁移。
+FastAPI + SQLAlchemy 2.x + PostgreSQL 的最小可运行骨架：服务能起、健康检查可用、数据库连得上并完成首次迁移。
 账号业务接口（注册、登录等）不在本次范围。
 
 ## 1. 前置条件
 
 - Python 3.11+（本地验证环境为 3.13.5）
 - PostgreSQL 13+（本地验证环境为 17.12），`psql` / `pg_isready` 在 PATH 中
-- 首次启动需要能创建本地库：本机有免密 `sudo` 时脚本会自动创建 `app` 角色与 `appdb` 库；没有则先手动建好库，再执行启动脚本
+- Redis 5+（本地验证环境为 7.x），就绪检查会 `PING` 一次
+- 首次启动需要能创建本地库：本机有免密 `sudo` 时脚本会自动创建 `app` 角色与 `appdb` 库；没有则先手动建好库
 
 ## 2. 一条命令启动
 
@@ -18,94 +19,72 @@ make up
 
 脚本依次做：建 `.venv` 并装依赖 → 若无 `.env` 则从 `.env.example` 生成 → 确保本地库存在 → `alembic upgrade head` → 启动 uvicorn。
 
-默认监听 `http://127.0.0.1:8000`，接口文档 `/docs`。
-
-跳过本地库初始化（库已由他人/运维准备好时）：
-
-```bash
-SKIP_DB_BOOTSTRAP=1 make up
-```
+默认监听 `http://127.0.0.1:8000`（可用 `BIND_HOST` / `BIND_PORT` 覆盖，这两个是部署层参数，不是应用环境变量），接口文档 `/docs`。
+库已由他人/运维准备好时可 `SKIP_DB_BOOTSTRAP=1 make up`。
 
 ## 3. 健康检查
 
 | 方法 | 路径 | 说明 | 成功 | 失败 |
 | --- | --- | --- | --- | --- |
-| GET | `/health` | 存活探针，不访问数据库 | 200 | — |
-| GET | `/health/ready` | 就绪探针，执行 `SELECT 1` 探测数据库 | 200 | 503 |
+| GET | `/health` | 存活探针，不查数据库/Redis | 200 | 进程关停时 503 + 统一错误体 |
+| GET | `/health/ready` | 就绪探针，四项检查 | 200 `ready` | 503 `not_ready`，响应体结构与 200 一致 |
 
-成功响应示例：
+`/health` 字段：`status`（`ok` / `degraded`）、`version`、`time`（RFC 3339 UTC）、`uptime_seconds`；`env` 为可选字段，前端不得依赖。
+
+`/health/ready` 的 `checks` 固定四个键：`database` / `redis` / `storage` / `llm_config`。每项结构：
 
 ```json
-{"status":"ok","service":"team-workspace1-backend","version":"0.1.0","env":"local"}
+{"ok": true, "latency_ms": 25.64, "message": null}
+```
+
+失败时 `ok:false` 并给 `message`，不带连接串、密钥与堆栈；`llm_config` 只校验环境变量齐全，不发起真实模型调用。
+
+成功与未就绪示例：
+
+```json
+{"status":"ready","version":"0.1.0","time":"2026-12-24T06:23:59.523Z","uptime_seconds":31.462,"env":"development",
+ "checks":{"database":{"ok":true,"latency_ms":25.64,"message":null},"redis":{"ok":true,"latency_ms":0.94,"message":null},
+ "storage":{"ok":true,"latency_ms":1.05,"message":null},"llm_config":{"ok":true,"latency_ms":0.01,"message":null}}}
 ```
 
 ```json
-{"status":"ready","service":"team-workspace1-backend","version":"0.1.0","env":"local",
- "checks":{"database":{"status":"ok","latency_ms":26.15,"error":null}}}
+{"status":"not_ready","version":"0.1.0","time":"2026-12-24T06:24:05.343Z","uptime_seconds":37.282,"env":"development",
+ "checks":{"database":{"ok":false,"latency_ms":null,"message":"database unavailable (OperationalError)"},
+ "redis":{"ok":true,"latency_ms":0.78,"message":null},"storage":{"ok":true,"latency_ms":0.84,"message":null},
+ "llm_config":{"ok":true,"latency_ms":0.01,"message":null}}}
 ```
 
-数据库不可用时就绪检查返回 503：
+关停期间 `/health` 返回 503 与统一错误体：
 
 ```json
-{"status":"not_ready","service":"team-workspace1-backend","version":"0.1.0","env":"local",
- "checks":{"database":{"status":"error","latency_ms":null,
- "error":"OperationalError: connection failed: connection to server at \"127.0.0.1\", port 5432 failed: Connection refused"}}}
+{"error":{"code":"SERVICE_SHUTTING_DOWN","message":"service is shutting down"},"time":"2026-12-24T06:23:59.465Z"}
 ```
+
+冒烟测试：`./backend/scripts/smoke_test.sh [base_url]`。
 
 ## 4. 环境变量
 
-全部从环境变量读取，示例见 [.env.example](.env.example)；`.env` 已加入 `.gitignore`，不入库。
+全部从环境变量读取，最终名单与占位值见 [.env.example](.env.example)；`.env` 已加入 `.gitignore`，不入库。
 
-| 变量 | 必填 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `DATABASE_URL` | 是 | 无 | `postgresql+psycopg://user:pass@host:port/db`，无默认值以免误连 |
-| `APP_NAME` / `APP_ENV` | 否 | `team-workspace1-backend` / `local` | 服务标识，出现在健康检查响应中 |
-| `APP_HOST` / `APP_PORT` | 否 | `127.0.0.1` / `8000` | 监听地址与端口 |
-| `LOG_LEVEL` | 否 | `INFO` | 日志级别 |
-| `DB_ECHO` | 否 | `false` | 是否打印 SQL |
-| `DB_POOL_SIZE` / `DB_POOL_MAX_OVERFLOW` / `DB_POOL_TIMEOUT` / `DB_POOL_RECYCLE` | 否 | `5` / `5` / `5` / `1800` | 连接池参数 |
-| `DB_CONNECT_TIMEOUT` | 否 | `5` | 建连超时（秒） |
-| `READY_TIMEOUT_SECONDS` | 否 | `2` | 就绪检查预留超时（秒） |
+- 密钥类：`DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`、`LLM_API_KEY`，由部署运维注入，仓库不存真实值。
+- 服务标识沿用 Compose 的 service 名（`backend`），没有 `APP_NAME`；令牌密钥叫 `JWT_SECRET`；应用侧只认 `DATABASE_URL`，`POSTGRES_USER/PASSWORD/DB` 只给 PG 容器用。
+- `APP_ENV` 取 `development` / `test` / `production`；`ENABLE_API_DOCS=false` 时关闭 `/docs`、`/redoc`、`/openapi.json`。
+- `LOG_FORMAT` 取 `text` / `json`。
+- `CORS_ALLOWED_ORIGINS`、`TRUSTED_HOSTS`、`UPLOAD_ALLOWED_MIME_TYPES` 为逗号分隔；前两者留空则不启用对应中间件。
 
 ## 5. 数据库与迁移
 
-- 迁移目录 `backend/alembic/`，首个迁移 `0001_baseline` 建 `users` 表（`id/email/password_hash/is_active/created_at/updated_at`）。
-- 常用命令（在 `backend/` 下执行，已激活 `.venv`）：
+- 迁移目录 `backend/alembic/`，唯一迁移 `0001_baseline` 建 `users` 表。
+- `users`：`id uuid pk`、`email varchar(320) NOT NULL UNIQUE`（应用层 trim + 小写）、`password_hash text NOT NULL`、`display_name varchar(64) NOT NULL`（CHECK 长度 1–64）、`status varchar(16) NOT NULL DEFAULT 'active'`（CHECK `active`/`disabled`）、`last_login_at timestamptz NULL`、`created_at` / `updated_at timestamptz NOT NULL`。
+- 口令哈希：Argon2id（[passwords.py](app/security/passwords.py)），`time_cost=ARGON2_TIME_COST`、`memory_cost=ARGON2_MEMORY_COST_KIB`、`parallelism=1`、`hash_len=32`、盐 16 字节由库生成。
 
 ```bash
-alembic upgrade head          # 应用迁移
-alembic current               # 查看当前版本
+alembic upgrade head                       # 应用迁移
+alembic current                            # 当前版本
 alembic revision --autogenerate -m "描述"   # 模型变更后生成新迁移
-alembic downgrade -1          # 回退一步
+alembic downgrade -1                       # 回退一步
 ```
 
-`users` 表是最小可迁移基线，字段以数据模型文档为准，后续通过新迁移调整，不直接改 `0001_baseline`。
+## 6. 与架构文档的偏差
 
-## 6. 实测记录（2026-12-24）
-
-环境：Linux 容器，Python 3.13.5，PostgreSQL 17.12（本机 127.0.0.1:5432），uvicorn 单进程。
-
-```text
-[1/5] 准备 Python 虚拟环境与依赖
-[2/5] 准备 .env
-[3/5] 准备本地开发库
-  数据库连接可用（app@127.0.0.1:5432/appdb），跳过初始化
-[4/5] 执行数据库迁移
-INFO  [alembic.runtime.migration] Running upgrade  -> 0001_baseline, initial baseline: users
-[5/5] 启动服务 http://127.0.0.1:8000
-INFO:     Started server process [11692]
-2026-12-24 14:17:07,707 INFO    [app.main] service started name=team-workspace1-backend version=0.1.0 env=local db=postgresql+psycopg://app:***@127.0.0.1:5432/appdb
-INFO:     Application startup complete.
-INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
-```
-
-`GET /health` → 200，`GET /health/ready` → 200（`latency_ms` 26.15）；停掉数据库后 `/health/ready` → 503 且 `/health` 仍 200，重启数据库后自动恢复 200。
-
-## 7. 与架构文档的偏差（待架构设计师补充）
-
-任务描述的架构产物在当前仓库的两个分支（`main`、`trae/agent-35afb01b67979d0a`）中均不存在，仓库只有 `README.md` 与初始提交。因此按任务给的最小描述实现，以下内容非最终契约：
-
-1. `docs/02-技术选型.md` 缺失 → 按任务指定 FastAPI + SQLAlchemy（同步 Session）+ PostgreSQL，驱动选用 psycopg3（`postgresql+psycopg`）。
-2. `api/openapi.yaml` 缺失 → `/health`、`/health/ready` 的路径、状态码与响应字段为本次自定实现（见第 3 节），**未**在仓库创建 `api/openapi.yaml`，契约文件仍由架构设计师产出，落地后按契约对齐。
-3. `docs/03-数据模型.md` 缺失 → `users` 表仅最小基线，`password_hash` 允许为空、未定哈希算法，待数据模型文档确认后新增迁移。
-4. `docs/06-环境变量清单.md` 缺失 → 变量名与默认值为本次自定（见第 4 节），以清单为准对齐。
+任务指定的架构产物（`docs/02-技术选型.md`、`api/openapi.yaml`、`docs/03-数据模型.md`、`docs/06-环境变量清单.md`）不在本仓库任何分支中，仓库只有 `README.md` 与初始提交；因此接口字段、表结构与变量名先按架构设计师口述口径实现，契约文件仍由架构设计师产出，落地后按契约对齐。

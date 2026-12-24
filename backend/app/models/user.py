@@ -1,23 +1,31 @@
 """
-用户表（最小可迁移基线）。
+用户表（按架构设计师 2026-12-24 口径）。
 
-字段来源说明：docs/03-数据模型.md 在本仓库中不存在，因此按「最小可迁移基线」建表，
-仅覆盖骨架验证所需字段。正式字段（如手机号、昵称、软删除、审计列等）以架构设计师
-发布的数据模型文档为准，届时由新的迁移文件调整，不直接改本迁移。
+- password_hash：text NOT NULL（本阶段无第三方登录，可空等于允许无口令账号）
+- display_name：varchar(64) NOT NULL，长度 1–64
+- status：varchar(16) NOT NULL DEFAULT 'active'，取值 active / disabled
+- last_login_at：timestamptz NULL，仅成功登录时写
+- email：入库前 trim + 转小写，varchar(320) NOT NULL UNIQUE
 """
 
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, func, text
+from sqlalchemy import CheckConstraint, DateTime, String, Text, func, text
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from app.models.base import Base
 
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'disabled')", name="status_allowed"),
+        CheckConstraint(
+            "char_length(display_name) BETWEEN 1 AND 64", name="display_name_length"
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -25,10 +33,13 @@ class User(Base):
         server_default=text("gen_random_uuid()"),
     )
     email: Mapped[str] = mapped_column(String(320), nullable=False, unique=True)
-    # 待架构确认密码哈希算法（argon2/bcrypt）后再约束非空与算法标识
-    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    is_active: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("true")
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'active'")
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -39,3 +50,8 @@ class User(Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
+
+    @validates("email")
+    def _normalize_email(self, key: str, value: str) -> str:
+        """入库前 trim + 转小写，避免大小写/空格造成的重复账号。"""
+        return value.strip().lower()

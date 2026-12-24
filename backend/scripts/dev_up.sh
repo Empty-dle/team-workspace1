@@ -26,6 +26,10 @@ set -a
 . ./.env
 set +a
 
+# 监听地址属于部署层参数，不占应用环境变量名；容器里由 Compose/uvicorn 参数决定
+BIND_HOST="${BIND_HOST:-127.0.0.1}"
+BIND_PORT="${BIND_PORT:-8000}"
+
 echo "[3/5] 准备本地开发库"
 if [ "${SKIP_DB_BOOTSTRAP:-0}" = "1" ]; then
     echo "  按 SKIP_DB_BOOTSTRAP=1 跳过"
@@ -36,8 +40,8 @@ fi
 echo "[4/5] 执行数据库迁移"
 "${VENV_DIR}/bin/alembic" upgrade head
 
-echo "[5/5] 启动服务 http://${APP_HOST}:${APP_PORT}"
+echo "[5/5] 启动服务 http://${BIND_HOST}:${BIND_PORT}"
 exec "${VENV_DIR}/bin/uvicorn" app.main:app \
-    --host "${APP_HOST}" \
-    --port "${APP_PORT}" \
+    --host "${BIND_HOST}" \
+    --port "${BIND_PORT}" \
     --log-level "$(echo "${LOG_LEVEL}" | tr '[:upper:]' '[:lower:]')"

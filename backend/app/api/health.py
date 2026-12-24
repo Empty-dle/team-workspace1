@@ -1,78 +1,83 @@
 """健康检查接口。
 
-契约来源：api/openapi.yaml 在本仓库中不存在，以下为按最小定义实现的响应体，
-待架构设计师补齐契约文件后对齐（字段名、状态码以契约文件为准）。
+口径（架构设计师 2026-12-24 确认）：
+- GET /health：status(ok|degraded) / version / time / uptime_seconds；不查数据库；
+  进程关停时返回 503 + 统一错误体。
+- GET /health/ready：就绪 200 status=ready；未就绪 503 且响应体结构与 200 完全一致，
+  仅 status=not_ready、失败项 ok=false 并带 message。
+- checks 固定四个键：database / redis / storage / llm_config。
 """
 
 import logging
 
 from fastapi import APIRouter, Response, status
-from pydantic import BaseModel, Field
-from sqlalchemy.exc import SQLAlchemyError
+from fastapi.responses import JSONResponse
 
 from app.config import get_settings
-from app.db import check_database
+from app.health_checks import run_readiness_checks
+from app.schemas import (
+    ErrorDetail,
+    ErrorResponse,
+    HealthResponse,
+    ReadinessResponse,
+    utc_now_rfc3339,
+)
+from app.state import state
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/health", tags=["health"])
 
 
-class HealthResponse(BaseModel):
-    status: str = Field(description="ok：进程存活")
-    service: str
-    version: str
-    env: str
+@router.get(
+    "",
+    response_model=HealthResponse,
+    responses={503: {"model": ErrorResponse, "description": "进程正在关停"}},
+    summary="存活检查",
+)
+def health() -> HealthResponse | JSONResponse:
+    """只反映进程存活，不访问数据库/缓存等外部依赖。"""
+    if state.shutting_down:
+        body = ErrorResponse(
+            error=ErrorDetail(
+                code="SERVICE_SHUTTING_DOWN", message="service is shutting down"
+            ),
+            time=utc_now_rfc3339(),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=body.model_dump()
+        )
 
-
-class CheckResult(BaseModel):
-    status: str = Field(description="ok / error")
-    latency_ms: float | None = None
-    error: str | None = None
-
-
-class ReadinessResponse(BaseModel):
-    status: str = Field(description="ready / not_ready")
-    service: str
-    version: str
-    env: str
-    checks: dict[str, CheckResult]
-
-
-@router.get("", response_model=HealthResponse, summary="存活检查")
-def health() -> HealthResponse:
-    """只反映进程存活，不访问外部依赖，供容器/进程存活探针使用。"""
     settings = get_settings()
     return HealthResponse(
         status="ok",
-        service=settings.app_name,
         version=settings.app_version,
+        time=utc_now_rfc3339(),
+        uptime_seconds=state.uptime_seconds,
         env=settings.app_env,
     )
 
 
-@router.get("/ready", response_model=ReadinessResponse, summary="就绪检查")
+@router.get(
+    "/ready",
+    response_model=ReadinessResponse,
+    responses={503: {"model": ReadinessResponse, "description": "未就绪，响应体结构同 200"}},
+    summary="就绪检查",
+)
 def readiness(response: Response) -> ReadinessResponse:
-    """检查数据库连通性；不可用时返回 503，供流量接入判断。"""
     settings = get_settings()
-    try:
-        latency_ms = check_database()
-        checks = {"database": CheckResult(status="ok", latency_ms=latency_ms)}
-        overall = "ready"
-    except SQLAlchemyError as exc:
-        logger.warning("readiness check failed: database unreachable: %s", exc)
+    checks = run_readiness_checks()
+    ready = all(item.ok for item in checks.values())
+
+    if not ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        checks = {
-            "database": CheckResult(
-                status="error",
-                error=f"{type(exc).__name__}: {exc.orig if exc.orig is not None else exc}",
-            )
-        }
-        overall = "not_ready"
+        failed = [name for name, item in checks.items() if not item.ok]
+        logger.warning("readiness not ready, failed checks: %s", ", ".join(failed))
 
     return ReadinessResponse(
-        status=overall,
-        service=settings.app_name,
+        status="ready" if ready else "not_ready",
         version=settings.app_version,
+        time=utc_now_rfc3339(),
+        uptime_seconds=state.uptime_seconds,
         env=settings.app_env,
         checks=checks,
     )

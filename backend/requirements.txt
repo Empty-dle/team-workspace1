@@ -7,3 +7,7 @@ psycopg[binary]>=3.1,<4.0
 alembic>=1.13,<2.0
 # 环境变量配置
 pydantic-settings>=2.4,<3.0
+# 就绪检查：Redis 连通性
+redis>=5.0,<7.0
+# 口令哈希：Argon2id
+argon2-cffi>=23.1,<26.0

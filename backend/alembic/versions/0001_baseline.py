@@ -1,7 +1,11 @@
 """initial baseline: users
 
-最小可迁移基线。正式表结构以架构设计师的 docs/03-数据模型.md 为准，
-该文档当前不在本仓库中，因此只建骨架验证所需的最小字段集。
+0001 尚未合入，按架构设计师 2026-12-24 口径直接改写（未新增 0002）：
+- password_hash: text NOT NULL
+- display_name: varchar(64) NOT NULL，长度 1–64
+- status: varchar(16) NOT NULL DEFAULT 'active'，CHECK IN ('active','disabled')
+- last_login_at: timestamptz NULL
+- email: varchar(320) NOT NULL UNIQUE（应用层 trim + 小写）
 
 Revision ID: 0001_baseline
 Revises:
@@ -30,10 +34,12 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("email", sa.String(length=320), nullable=False),
-        sa.Column("password_hash", sa.String(length=255), nullable=True),
+        sa.Column("password_hash", sa.Text(), nullable=False),
+        sa.Column("display_name", sa.String(length=64), nullable=False),
         sa.Column(
-            "is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False
+            "status", sa.String(length=16), server_default=sa.text("'active'"), nullable=False
         ),
+        sa.Column("last_login_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -45,6 +51,11 @@ def upgrade() -> None:
             sa.DateTime(timezone=True),
             server_default=sa.text("now()"),
             nullable=False,
+        ),
+        sa.CheckConstraint("status IN ('active', 'disabled')", name="status_allowed"),
+        sa.CheckConstraint(
+            "char_length(display_name) BETWEEN 1 AND 64",
+            name="display_name_length",
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_users")),
         sa.UniqueConstraint("email", name=op.f("uq_users_email")),
