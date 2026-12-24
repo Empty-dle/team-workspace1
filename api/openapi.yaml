@@ -1,0 +1,1155 @@
+openapi: 3.0.3
+
+info:
+  title: 智能学习辅助系统 API
+  version: 0.1.0
+  description: |
+    第 1 阶（地基与指标口径基线）接口契约。
+
+    **定义状态约定**
+    - 无 `x-status` 标记：正式定义，前后端可直接实现与联调（本阶段为健康检查与账号体系）。
+    - `x-status: skeleton`：字段骨架，仅锁定资源名、字段名与错误码，具体行为标注「后续阶段细化」。
+      骨架内的字段可能增删，实现前需以新版本契约确认为准，不得按骨架直接开发。
+
+    **通用约定**
+    - 所有业务接口前缀 `/api/v1`；健康检查不带版本前缀。
+    - 请求与响应体一律 `application/json`（上传除外，为 `multipart/form-data`）。
+    - 字段命名 `snake_case`，时间为 RFC 3339（UTC，带 `Z`），分页从 1 开始。
+    - 鉴权：`Authorization: Bearer <access_token>`。**路径与查询参数不接受 `user_id`**，当前用户一律取自令牌。
+    - 错误统一返回 `ErrorEnvelope`，错误码枚举见 `components.schemas.ErrorCode`。
+    - 越权访问他人资源返回 `404 NOT_FOUND`（不区分「不存在」与「无权限」），避免资源枚举。
+  contact:
+    name: 架构设计师
+    url: https://example.com/team
+
+servers:
+  - url: http://localhost:8000
+    description: 本地开发
+  - url: https://api.example.com
+    description: 云服务器（占位域名，部署时替换）
+
+tags:
+  - name: health
+    description: 健康检查（无需鉴权）
+  - name: auth
+    description: 账号体系（无需鉴权的入口 + 需鉴权的当前用户）
+  - name: documents
+    description: 资料上传与解析（骨架，后续阶段细化）
+  - name: memories
+    description: 长期记忆（骨架，后续阶段细化）
+  - name: reviews
+    description: 复习项与作答（骨架，后续阶段细化）
+  - name: proficiency
+    description: 熟练度与进度（骨架，后续阶段细化）
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: 存活检查
+      description: 进程是否存活，不检查依赖。用于容器 liveness 探针与外部监控，必须 P99 < 100ms 且不产生数据库访问。
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: 进程存活
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+        '503':
+          description: 进程正在关闭或不可用
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /health/ready:
+    get:
+      tags: [health]
+      summary: 就绪检查
+      description: |
+        检查依赖是否可用：数据库、Redis、文件存储目录可写、模型调用配置是否完整（**不做真实模型调用**，只校验配置与密钥存在）。
+        任一依赖不可用返回 503，便于部署运维在发布时判断是否接流量。
+      operationId: getReadiness
+      security: []
+      responses:
+        '200':
+          description: 依赖全部就绪
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessStatus'
+        '503':
+          description: 至少一项依赖不可用（响应体同 ReadinessStatus，status=not_ready）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessStatus'
+
+  /api/v1/auth/register:
+    post:
+      tags: [auth]
+      summary: 注册
+      description: |
+        邮箱 + 口令注册。邮箱大小写不敏感且全局唯一；口令仅存 Argon2id 哈希。
+        本阶段不发送验证邮件，注册成功即可登录。注册成功不自动登录，前端需再调用登录接口。
+      operationId: register
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: 注册成功，返回脱敏后的用户信息（不含口令与哈希）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '409':
+          description: 邮箱已被注册
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: EMAIL_ALREADY_EXISTS
+                  message: 该邮箱已注册
+                  details: []
+                  request_id: 6f1c2f4a9b7e4c1d
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: 登录
+      description: |
+        校验邮箱口令，签发 JWT 访问令牌（HS256，默认 2 小时有效）。
+        同一 IP + 邮箱连续失败 5 次后限流 15 分钟，返回 429。
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          description: 邮箱或口令错误（**不区分**两者，避免账号枚举）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: INVALID_CREDENTIALS
+                  message: 邮箱或口令错误
+                  details: []
+                  request_id: 6f1c2f4a9b7e4c1d
+        '403':
+          description: 账号被禁用
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: ACCOUNT_DISABLED
+                  message: 账号已被禁用
+                  details: []
+                  request_id: 6f1c2f4a9b7e4c1d
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/auth/me:
+    get:
+      tags: [auth]
+      summary: 当前用户
+      description: 用令牌换取当前登录用户信息。前端刷新页面时用它恢复登录态。令牌无效或过期返回 401。
+      operationId: getCurrentUser
+      responses:
+        '200':
+          description: 当前用户信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/documents:
+    get:
+      tags: [documents]
+      x-status: skeleton
+      x-phase: 2
+      summary: 资料列表（后续阶段细化）
+      description: |
+        后续阶段细化。骨架锁定：分页参数、排序默认值、返回字段。
+        未定：是否按标签/资料集过滤、是否支持关键词搜索。
+      operationId: listDocuments
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 资料分页列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [documents]
+      x-status: skeleton
+      x-phase: 2
+      summary: 上传资料（后续阶段细化）
+      description: |
+        后续阶段细化。骨架锁定：`multipart/form-data`、单文件 ≤ 50MB、类型白名单（PDF/DOCX/MD/TXT，**待确认 Q4**）、
+        同用户相同 SHA-256 复用既有资料并返回 200。解析流程与切片规则不在本阶段定义。
+      operationId: uploadDocument
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 资料文件，≤ 50MB
+                title:
+                  type: string
+                  maxLength: 200
+                  description: 可选标题，缺省取文件名去扩展名
+      responses:
+        '201':
+          description: 上传成功，进入解析队列
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '200':
+          description: 内容重复，返回已存在的资料
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/documents/{documentId}:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [documents]
+      x-status: skeleton
+      x-phase: 2
+      summary: 资料详情（后续阶段细化）
+      operationId: getDocument
+      responses:
+        '200':
+          description: 资料详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [documents]
+      x-status: skeleton
+      x-phase: 2
+      summary: 删除资料（后续阶段细化）
+      description: 后续阶段细化。骨架约定：级联删除切片与复习项，记忆条目保留但断开来源引用；文件同步删除。
+      operationId: deleteDocument
+      responses:
+        '204':
+          description: 已删除
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/documents/{documentId}/chunks:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [documents]
+      x-status: skeleton
+      x-phase: 2
+      summary: 资料切片列表（后续阶段细化）
+      operationId: listDocumentChunks
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 切片分页列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChunkPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/memories:
+    get:
+      tags: [memories]
+      x-status: skeleton
+      x-phase: 2
+      summary: 记忆列表（后续阶段细化）
+      operationId: listMemories
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: kind
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/MemoryKind'
+      responses:
+        '200':
+          description: 记忆分页列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [memories]
+      x-status: skeleton
+      x-phase: 2
+      summary: 手动新增记忆（后续阶段细化）
+      operationId: createMemory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryCreate'
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Memory'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/review-items:
+    get:
+      tags: [reviews]
+      x-status: skeleton
+      x-phase: 3
+      summary: 复习项列表 / 到期队列（后续阶段细化）
+      description: 后续阶段细化。骨架锁定：默认只返回 `status=active`，按 `due_at` 升序；排程算法第 3 阶定。
+      operationId: listReviewItems
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [active, suspended, retired]
+            default: active
+        - name: due_before
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+          description: 只返回该时刻前到期的复习项，用于「今日待复习」
+      responses:
+        '200':
+          description: 复习项分页列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewItemPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/review-items/{reviewItemId}/reviews:
+    parameters:
+      - $ref: '#/components/parameters/ReviewItemId'
+    post:
+      tags: [reviews]
+      x-status: skeleton
+      x-phase: 3
+      summary: 提交一次作答（后续阶段细化）
+      description: |
+        后续阶段细化。骨架锁定：三档结果（correct/partial/wrong）、`client_request_id` 幂等、响应内**同步返回**重算后的熟练度
+        （对应口径文档 U1：日志与快照同事务写入）。是否立即回填下一次 `due_at` 由第 3 阶排程算法决定。
+      operationId: submitReview
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewSubmitRequest'
+      responses:
+        '201':
+          description: 作答已记录，返回本次日志与该切片的最新熟练度
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewSubmitResult'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/proficiency/overview:
+    get:
+      tags: [proficiency]
+      x-status: skeleton
+      x-phase: 3
+      summary: 熟练度总览（后续阶段细化）
+      description: 后续阶段细化。用于「进度与熟练度可视化」首页：按文档列出最新熟练度、等级分布、最近 30 天趋势。
+      operationId: getProficiencyOverview
+      responses:
+        '200':
+          description: 总览数据
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProficiencyOverview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/proficiency/{targetType}/{targetId}:
+    parameters:
+      - name: targetType
+        in: path
+        required: true
+        schema:
+          type: string
+          enum: [chunk, document]
+      - name: targetId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [proficiency]
+      x-status: skeleton
+      x-phase: 3
+      summary: 单个目标的熟练度（后续阶段细化）
+      description: 后续阶段细化。无任何作答记录时 `score` 与 `level` 为 null / unevaluated（口径 T1），不返回 404。
+      operationId: getProficiency
+      responses:
+        '200':
+          description: 最新熟练度快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProficiencySnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        登录返回的访问令牌，`Authorization: Bearer <token>`。
+        HS256 签名，默认 7200 秒有效；过期需重新登录（本阶段不做 refresh token，见决策记录 001）。
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    DocumentId:
+      name: documentId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ReviewItemId:
+      name: reviewItemId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    ValidationError:
+      description: 请求体或参数校验失败
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: 请求参数校验失败
+              details:
+                - field: email
+                  reason: 邮箱格式不正确
+              request_id: 6f1c2f4a9b7e4c1d
+    Unauthorized:
+      description: 未携带令牌、令牌无效或已过期
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: UNAUTHORIZED
+              message: 未登录或登录已过期
+              details: []
+              request_id: 6f1c2f4a9b7e4c1d
+    NotFound:
+      description: 资源不存在，或不属于当前用户（二者不作区分）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: NOT_FOUND
+              message: 资源不存在
+              details: []
+              request_id: 6f1c2f4a9b7e4c1d
+    PayloadTooLarge:
+      description: 文件超过 50MB 上限
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: PAYLOAD_TOO_LARGE
+              message: 文件超过 52428800 字节上限
+              details: []
+              request_id: 6f1c2f4a9b7e4c1d
+    UnsupportedMediaType:
+      description: 文件类型不在白名单内
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: UNSUPPORTED_MEDIA_TYPE
+              message: 不支持的文件类型
+              details: []
+              request_id: 6f1c2f4a9b7e4c1d
+    RateLimited:
+      description: 触发限流
+      headers:
+        Retry-After:
+          description: 建议重试等待秒数
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: RATE_LIMITED
+              message: 请求过于频繁，请稍后重试
+              details: []
+              request_id: 6f1c2f4a9b7e4c1d
+
+  schemas:
+    ErrorCode:
+      type: string
+      description: 错误码枚举。新增错误码需同步 api/README.md 的错误码表并升版本。
+      enum:
+        - VALIDATION_ERROR
+        - UNAUTHORIZED
+        - INVALID_CREDENTIALS
+        - ACCOUNT_DISABLED
+        - FORBIDDEN
+        - NOT_FOUND
+        - EMAIL_ALREADY_EXISTS
+        - DUPLICATE_DOCUMENT
+        - PAYLOAD_TOO_LARGE
+        - UNSUPPORTED_MEDIA_TYPE
+        - RATE_LIMITED
+        - LLM_UPSTREAM_ERROR
+        - TASK_FAILED
+        - INTERNAL_ERROR
+        - SERVICE_UNAVAILABLE
+
+    ErrorDetail:
+      type: object
+      description: 字段级错误明细，仅在校验类错误中出现
+      required: [field, reason]
+      properties:
+        field:
+          type: string
+          example: email
+        reason:
+          type: string
+          example: 邮箱格式不正确
+
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code:
+              $ref: '#/components/schemas/ErrorCode'
+            message:
+              type: string
+              description: 面向用户的简短中文提示，可直接展示
+            details:
+              type: array
+              items:
+                $ref: '#/components/schemas/ErrorDetail'
+            request_id:
+              type: string
+              description: 服务端请求 ID，用于日志定位；与响应头 X-Request-Id 一致
+
+    HealthStatus:
+      type: object
+      required: [status, version, time]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+          example: 0.1.0
+        time:
+          type: string
+          format: date-time
+        uptime_seconds:
+          type: integer
+          minimum: 0
+
+    ReadinessStatus:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        checks:
+          type: object
+          required: [database, redis, storage, llm_config]
+          properties:
+            database:
+              $ref: '#/components/schemas/DependencyCheck'
+            redis:
+              $ref: '#/components/schemas/DependencyCheck'
+            storage:
+              $ref: '#/components/schemas/DependencyCheck'
+            llm_config:
+              $ref: '#/components/schemas/DependencyCheck'
+
+    DependencyCheck:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        latency_ms:
+          type: integer
+          minimum: 0
+        message:
+          type: string
+          description: 失败原因摘要，**不得包含密钥、连接串或堆栈**
+
+    User:
+      type: object
+      required: [id, email, display_name, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        display_name:
+          type: string
+          maxLength: 64
+        status:
+          type: string
+          enum: [active, disabled]
+        last_login_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    RegisterRequest:
+      type: object
+      required: [email, password, display_name]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: 大小写不敏感，服务端统一小写化后存储
+        password:
+          type: string
+          minLength: 10
+          maxLength: 128
+          description: 至少 10 位，需同时包含字母与数字；不落库明文
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 64
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    TokenResponse:
+      type: object
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          enum: [Bearer]
+        expires_in:
+          type: integer
+          description: 有效期秒数
+          example: 7200
+        user:
+          $ref: '#/components/schemas/User'
+
+    PageMeta:
+      type: object
+      required: [page, page_size, total]
+      properties:
+        page:
+          type: integer
+          minimum: 1
+        page_size:
+          type: integer
+          minimum: 1
+        total:
+          type: integer
+          minimum: 0
+
+    Document:
+      type: object
+      description: 资料（骨架字段，第 2 阶细化解析相关字段）
+      required: [id, title, original_filename, mime_type, size_bytes, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          maxLength: 200
+        original_filename:
+          type: string
+          maxLength: 255
+        mime_type:
+          type: string
+          example: application/pdf
+        size_bytes:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum: [uploaded, parsing, ready, failed]
+        error_message:
+          type: string
+          nullable: true
+        page_count:
+          type: integer
+          nullable: true
+        chunk_count:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    DocumentPage:
+      type: object
+      required: [items, meta]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Document'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+
+    DocumentChunk:
+      type: object
+      description: 资料切片（骨架字段）
+      required: [id, document_id, seq, content, char_count]
+      properties:
+        id:
+          type: string
+          format: uuid
+        document_id:
+          type: string
+          format: uuid
+        seq:
+          type: integer
+          minimum: 0
+        content:
+          type: string
+        char_count:
+          type: integer
+        page_from:
+          type: integer
+          nullable: true
+        page_to:
+          type: integer
+          nullable: true
+
+    ChunkPage:
+      type: object
+      required: [items, meta]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentChunk'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+
+    MemoryKind:
+      type: string
+      enum: [fact, preference, weak_point, summary]
+
+    Memory:
+      type: object
+      description: 长期记忆条目（骨架字段）
+      required: [id, kind, content, importance, confidence, reinforce_count, last_reinforced_at, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/MemoryKind'
+        content:
+          type: string
+          maxLength: 4000
+        source_document_id:
+          type: string
+          format: uuid
+          nullable: true
+        source_chunk_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        importance:
+          type: number
+          minimum: 0
+          maximum: 1
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        reinforce_count:
+          type: integer
+          minimum: 1
+        last_reinforced_at:
+          type: string
+          format: date-time
+        archived_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    MemoryCreate:
+      type: object
+      required: [kind, content]
+      properties:
+        kind:
+          $ref: '#/components/schemas/MemoryKind'
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        importance:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.5
+
+    MemoryPage:
+      type: object
+      required: [items, meta]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Memory'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+
+    ReviewItem:
+      type: object
+      description: 复习项（骨架字段；ease_factor / interval_days / due_at 的排程规则第 3 阶定）
+      required: [id, chunk_id, status, repetition_count, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        chunk_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [active, suspended, retired]
+        repetition_count:
+          type: integer
+          minimum: 0
+        interval_days:
+          type: integer
+          minimum: 0
+        ease_factor:
+          type: number
+        lapses:
+          type: integer
+          minimum: 0
+        due_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_reviewed_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    ReviewItemPage:
+      type: object
+      required: [items, meta]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReviewItem'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+
+    ReviewResult:
+      type: string
+      description: 作答结果三档；partial 在熟练度中计 0.5
+      enum: [correct, partial, wrong]
+
+    ReviewSubmitRequest:
+      type: object
+      required: [result]
+      properties:
+        result:
+          $ref: '#/components/schemas/ReviewResult'
+        response_ms:
+          type: integer
+          minimum: 0
+          description: 作答耗时，仅留档，不参与 v0.1 熟练度计算
+        client_request_id:
+          type: string
+          format: uuid
+          description: 幂等键。同一用户重复提交相同值只记一条日志
+
+    ReviewLog:
+      type: object
+      required: [id, review_item_id, result, reviewed_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        review_item_id:
+          type: string
+          format: uuid
+        result:
+          $ref: '#/components/schemas/ReviewResult'
+        response_ms:
+          type: integer
+          nullable: true
+        scheduled_interval_days:
+          type: integer
+          nullable: true
+        reviewed_at:
+          type: string
+          format: date-time
+
+    ReviewSubmitResult:
+      type: object
+      required: [review_log, proficiency]
+      properties:
+        review_log:
+          $ref: '#/components/schemas/ReviewLog'
+        proficiency:
+          $ref: '#/components/schemas/ProficiencySnapshot'
+
+    ProficiencyLevel:
+      type: string
+      enum: [unevaluated, novice, familiar, proficient, mastered]
+
+    ProficiencySnapshot:
+      type: object
+      description: |
+        熟练度快照（口径 v0.1，见 docs/04）。score 为 null 表示该目标从未作答（未评估），此时其余因子字段也为 null。
+      required: [target_type, target_id, algorithm_version, computed_at]
+      properties:
+        target_type:
+          type: string
+          enum: [chunk, document]
+        target_id:
+          type: string
+          format: uuid
+        algorithm_version:
+          type: string
+          example: v0.1
+        score:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+          description: 0–100，1 位小数
+        level:
+          $ref: '#/components/schemas/ProficiencyLevel'
+        accuracy:
+          type: number
+          minimum: 0
+          maximum: 1
+          nullable: true
+        review_count:
+          type: integer
+          minimum: 0
+          nullable: true
+        frequency_factor:
+          type: number
+          minimum: 0
+          maximum: 1
+          nullable: true
+        recency_factor:
+          type: number
+          minimum: 0
+          maximum: 1
+          nullable: true
+        computed_at:
+          type: string
+          format: date-time
+
+    ProficiencyOverview:
+      type: object
+      required: [overall, by_document, distribution]
+      properties:
+        overall:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+          description: 全部 active 复习项的等权平均；无数据时为 null
+        by_document:
+          type: array
+          items:
+            type: object
+            required: [document_id, title, score]
+            properties:
+              document_id:
+                type: string
+                format: uuid
+              title:
+                type: string
+              score:
+                type: number
+                nullable: true
+              level:
+                $ref: '#/components/schemas/ProficiencyLevel'
+        distribution:
+          type: object
+          description: 各等级的目标计数
+          properties:
+            unevaluated:
+              type: integer
+              minimum: 0
+            novice:
+              type: integer
+              minimum: 0
+            familiar:
+              type: integer
+              minimum: 0
+            proficient:
+              type: integer
+              minimum: 0
+            mastered:
+              type: integer
+              minimum: 0
