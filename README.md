@@ -61,10 +61,13 @@
 | [docs/05-模型调用抽象层.md](docs/05-模型调用抽象层.md) | LLM 接口边界、密钥读取、切换本地模型的改动面 | 后端、运维 |
 | [docs/06-环境变量清单.md](docs/06-环境变量清单.md) | 变量清单与 `.env.example` 模板 | 后端、运维 |
 | [docs/07-口径裁定-v1.md](docs/07-口径裁定-v1.md) | 账号接口、时间口径、健康检查语义、前端接口地址的最终裁定（与 02～06 冲突时以此为准） | 全员 |
+| [docs/08-第2阶-资料上传与存储设计增量.md](docs/08-第2阶-资料上传与存储设计增量.md) | 第 2 阶增量：落盘布局、切分与字符区间不变量、数据模型增量、5 条接口、删除语义 | 后端、前端、测试、运维 |
 | [docs/decisions/001-技术选型.md](docs/decisions/001-技术选型.md) | 选型决策记录 | 全员 |
 | [docs/decisions/002-熟练度口径-v0.1.md](docs/decisions/002-熟练度口径-v0.1.md) | 熟练度口径决策记录 | 全员 |
 | [docs/decisions/003-账号错误码与错误体.md](docs/decisions/003-账号错误码与错误体.md) | 错误体 `error` 包封、错误码收敛 | 后端、前端、测试 |
 | [docs/decisions/004-健康检查语义与时间序列化.md](docs/decisions/004-健康检查语义与时间序列化.md) | `degraded`/`not_ready` 判定、`checks` 键封闭、时间毫秒 Z | 后端、前端、测试、运维 |
+| [docs/decisions/005-存储布局与文件生命周期.md](docs/decisions/005-存储布局与文件生命周期.md) | 存储键格式改为按资料建目录、原文件与派生分离、去重与孤儿回收 | 后端、运维 |
+| [docs/decisions/006-切分与检索口径-v1.md](docs/decisions/006-切分与检索口径-v1.md) | 字符区间不变量、不跨页与 800 字裁定、`pg_trgm` 检索 | 后端、前端、测试 |
 | [api/openapi.yaml](api/openapi.yaml) | 接口契约（健康检查、账号体系为正式定义；其余为骨架） | 前端、后端、测试 |
 | [api/README.md](api/README.md) | 鉴权、错误码、分页、变更流程 | 前端、后端、测试 |
 

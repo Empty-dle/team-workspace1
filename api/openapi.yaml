@@ -2,21 +2,22 @@ openapi: 3.0.3
 
 info:
   title: 智能学习辅助系统 API
-  version: 0.1.0
+  version: 0.2.0
   description: |
-    第 1 阶（地基与指标口径基线）接口契约。
+    智能学习辅助系统接口契约。当前版本 0.2.0：第 1 阶基线 + **第 2 阶（资料上传与存储）增量**。
 
     **定义状态约定**
-    - 无 `x-status` 标记：正式定义，前后端可直接实现与联调（本阶段为健康检查与账号体系）。
+    - 无 `x-status` 标记：正式定义，前后端可直接实现与联调。当前已正式化：健康检查、账号体系、资料（上传/列表/解析状态/删除）、片段检索。
     - `x-status: skeleton`：字段骨架，仅锁定资源名、字段名与错误码，具体行为标注「后续阶段细化」。
       骨架内的字段可能增删，实现前需以新版本契约确认为准，不得按骨架直接开发。
 
     **通用约定**
     - 所有业务接口前缀 `/api/v1`；健康检查不带版本前缀。
     - 请求与响应体一律 `application/json`（上传除外，为 `multipart/form-data`）。
-    - 字段命名 `snake_case`，时间为 RFC 3339（UTC，带 `Z`），分页从 1 开始。
+    - 字段命名 `snake_case`，分页从 1 开始。
+    - 时间：一律 RFC 3339 UTC，**毫秒 3 位**、以 `Z` 结尾，如 `2026-12-24T06:00:00.000Z`；不接受也不返回本地时间与偏移量写法（裁定 v1）。
     - 鉴权：`Authorization: Bearer <access_token>`。**路径与查询参数不接受 `user_id`**，当前用户一律取自令牌。
-    - 错误统一返回 `ErrorEnvelope`，错误码枚举见 `components.schemas.ErrorCode`。
+    - 错误统一返回 `ErrorEnvelope`（外层键为 `error`，不是 `detail`），错误码枚举见 `components.schemas.ErrorCode`。
     - 越权访问他人资源返回 `404 NOT_FOUND`（不区分「不存在」与「无权限」），避免资源枚举。
   contact:
     name: 架构设计师
@@ -34,7 +35,9 @@ tags:
   - name: auth
     description: 账号体系（无需鉴权的入口 + 需鉴权的当前用户）
   - name: documents
-    description: 资料上传与解析（骨架，后续阶段细化）
+    description: 资料上传、存储与删除（第 2 阶正式定义）
+  - name: chunks
+    description: 片段检索与定位（第 2 阶正式定义）
   - name: memories
     description: 长期记忆（骨架，后续阶段细化）
   - name: reviews
@@ -199,16 +202,29 @@ paths:
   /api/v1/documents:
     get:
       tags: [documents]
-      x-status: skeleton
-      x-phase: 2
-      summary: 资料列表（后续阶段细化）
+      summary: 资料列表
       description: |
-        后续阶段细化。骨架锁定：分页参数、排序默认值、返回字段。
-        未定：是否按标签/资料集过滤、是否支持关键词搜索。
+        第 2 阶正式定义。按 `created_at` 倒序；分页与全站一致（页码分页）。
+        - `q` 对**标题**做模糊匹配（pg_trgm），不检索正文；正文检索用 `GET /api/v1/chunks/search`。
+        - 列表返回解析状态摘要；单份资料的实时轮询用 `GET /api/v1/documents/{documentId}/status`。
       operationId: listDocuments
       parameters:
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/PageSize'
+        - name: status
+          in: query
+          required: false
+          description: 按解析状态过滤
+          schema:
+            $ref: '#/components/schemas/DocumentStatus'
+        - name: q
+          in: query
+          required: false
+          description: 标题关键词，1–100 字；仅 1 字时退化为顺序扫描（仍可用）
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
       responses:
         '200':
           description: 资料分页列表
@@ -216,16 +232,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DocumentPage'
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
       tags: [documents]
-      x-status: skeleton
-      x-phase: 2
-      summary: 上传资料（后续阶段细化）
+      summary: 上传资料
       description: |
-        后续阶段细化。骨架锁定：`multipart/form-data`、单文件 ≤ 50MB、类型白名单（PDF/DOCX/MD/TXT，**待确认 Q4**）、
-        同用户相同 SHA-256 复用既有资料并返回 200。解析流程与切片规则不在本阶段定义。
+        第 2 阶正式定义。`multipart/form-data`；单文件 ≤ 52428800 字节；类型白名单 PDF/DOCX/MD/TXT（**待确认 Q4** 定稿后同步 415 分支）。
+
+        **去重**：同一用户已存在相同 `sha256` 的资料时，不新建记录、不重复占用磁盘，直接返回既有资料并置 `deduplicated=true`（HTTP 200）。
+        **同名**：文件名不参与唯一性判断，允许重名；`title` 缺省取文件名去扩展名，不自动追加序号（不隐式改写用户输入）。
+        上传成功立即返回，解析在后台进行，客户端用 `GET /api/v1/documents/{documentId}/status` 轮询。
       operationId: uploadDocument
       requestBody:
         required: true
@@ -245,80 +264,144 @@ paths:
                   description: 可选标题，缺省取文件名去扩展名
       responses:
         '201':
-          description: 上传成功，进入解析队列
+          description: 上传成功，已入解析队列（`deduplicated=false`）
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Document'
+                $ref: '#/components/schemas/DocumentUploadResult'
         '200':
-          description: 内容重复，返回已存在的资料
+          description: 内容重复，返回既有资料（`deduplicated=true`），不新建记录、不重复落盘
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Document'
+                $ref: '#/components/schemas/DocumentUploadResult'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
 
-  /api/v1/documents/{documentId}:
+  /api/v1/documents/{documentId}/status:
     parameters:
       - $ref: '#/components/parameters/DocumentId'
     get:
       tags: [documents]
-      x-status: skeleton
-      x-phase: 2
-      summary: 资料详情（后续阶段细化）
-      operationId: getDocument
+      summary: 查询解析状态
+      description: |
+        第 2 阶正式定义。轻量轮询接口，同时承担「单份资料详情」职责：标题、大小、分片数、失败原因都从这里取。
+        响应固定带 `Cache-Control: no-store`。`status=ready` 之前 `chunk_count=0`、`text_char_count` 为 null。
+        解析失败时 `parse.error` 非空，`error.message` 已脱敏，不回传解析器堆栈与文件路径。
+      operationId: getDocumentStatus
       responses:
         '200':
-          description: 资料详情
+          description: 解析状态
+          headers:
+            Cache-Control:
+              description: 固定为 `no-store`
+              schema:
+                type: string
+                example: no-store
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Document'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          $ref: '#/components/responses/NotFound'
-    delete:
-      tags: [documents]
-      x-status: skeleton
-      x-phase: 2
-      summary: 删除资料（后续阶段细化）
-      description: 后续阶段细化。骨架约定：级联删除切片与复习项，记忆条目保留但断开来源引用；文件同步删除。
-      operationId: deleteDocument
-      responses:
-        '204':
-          description: 已删除
+                $ref: '#/components/schemas/DocumentStatusPayload'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /api/v1/documents/{documentId}/chunks:
-    parameters:
-      - $ref: '#/components/parameters/DocumentId'
+  /api/v1/chunks/search:
     get:
-      tags: [documents]
-      x-status: skeleton
-      x-phase: 2
-      summary: 资料切片列表（后续阶段细化）
-      operationId: listDocumentChunks
+      tags: [chunks]
+      summary: 检索片段 / 按页码定位片段
+      description: |
+        第 2 阶正式定义。同一接口两种用法：
+
+        - **检索**：给 `q`（对 `content` 做 pg_trgm 模糊匹配，不分词），可叠加 `document_id` 缩小范围。
+        - **定位**：不给 `q`、只给 `document_id`（可再加 `page_from`/`page_to`），按 `seq` 升序返回该资料的片段，用于回看原文与核对字符区间。
+
+        `q` 与 `document_id` 至少给一个，否则 400。命中只来自 `status=ready` 的资料；`document_id` 指向未就绪资料时返回 409 `DOCUMENT_NOT_READY`。
+        返回 `content` 全文（单片段 ≤800 字，高亮由前端做），并给出 `char_start`/`char_end`：二者满足 `content == text[char_start:char_end]`（0 基、半开区间），可用于与原文逐字比对。
+      operationId: searchChunks
       parameters:
+        - name: q
+          in: query
+          required: false
+          description: 关键词，1–100 字；与 `document_id` 至少给一个
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: document_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: page_from
+          in: query
+          required: false
+          description: 页码下界（含），仅在给了 `document_id` 时有效
+          schema:
+            type: integer
+            minimum: 1
+        - name: page_to
+          in: query
+          required: false
+          description: 页码上界（含）
+          schema:
+            type: integer
+            minimum: 1
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/PageSize'
       responses:
         '200':
-          description: 切片分页列表
+          description: 片段分页结果
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChunkPage'
+                $ref: '#/components/schemas/ChunkSearchPage'
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/DocumentNotReady'
+
+  /api/v1/documents/{documentId}:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    delete:
+      tags: [documents]
+      summary: 删除资料
+      description: |
+        第 2 阶正式定义。**不可恢复**，同步删除并返回删除清单。
+
+        删除范围：资料行；其全部片段；指向这些片段的复习项；以及指向本文档/这些片段的多态熟练度快照（`proficiency_snapshots.target_id` 无外键，必须显式删除，否则留下悬空引用）。
+
+        记忆条目不删除：`source_document_id` 由外键置空，同时写入 `source_deleted_at`，供第 3 阶识别「来源已失效」的记忆并安排复核。
+
+        文件删除在数据库事务提交后执行；失败不回滚数据库，返回 `files.cleanup_pending=true` 并进入清理重试任务，由每日孤儿文件扫描兜底。
+
+        解析进行中允许删除：后台任务在写入片段前校验资料行是否仍存在，不存在即放弃。
+        重复删除返回 404（此时已不存在），前端按成功处理。
+      operationId: deleteDocument
+      responses:
+        '200':
+          description: 已删除，返回删除清单
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletionManifest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /api/v1/memories:
     get:
@@ -568,6 +651,18 @@ components:
               message: 资源不存在
               details: []
               request_id: 6f1c2f4a9b7e4c1d
+    DocumentNotReady:
+      description: 目标资料尚未解析完成（只有 `status=ready` 的资料可检索）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: DOCUMENT_NOT_READY
+              message: 资料尚未解析完成，请稍后再试
+              details: []
+              request_id: 6f1c2f4a9b7e4c1d
     PayloadTooLarge:
       description: 文件超过 50MB 上限
       content:
@@ -623,6 +718,7 @@ components:
         - NOT_FOUND
         - EMAIL_ALREADY_EXISTS
         - DUPLICATE_DOCUMENT
+        - DOCUMENT_NOT_READY
         - PAYLOAD_TOO_LARGE
         - UNSUPPORTED_MEDIA_TYPE
         - RATE_LIMITED
@@ -799,10 +895,30 @@ components:
           type: integer
           minimum: 0
 
+    DocumentStatus:
+      type: string
+      description: 解析状态。`uploaded`（已落盘待入队）→ `parsing` → `ready`；任一环节失败 → `failed`（可重试回到 `parsing`）
+      enum: [uploaded, parsing, ready, failed]
+
+    ParseErrorCode:
+      type: string
+      description: 解析失败原因分类（面向用户可解释，不含解析器堆栈）。新增值需升契约版本并广播。
+      enum:
+        - UNSUPPORTED_TYPE
+        - FILE_TOO_LARGE
+        - CORRUPT_FILE
+        - ENCRYPTED_FILE
+        - NO_TEXT_LAYER
+        - PARSE_TIMEOUT
+        - STORAGE_ERROR
+        - INTERNAL
+
     Document:
       type: object
-      description: 资料（骨架字段，第 2 阶细化解析相关字段）
-      required: [id, title, original_filename, mime_type, size_bytes, status, created_at]
+      description: |
+        资料。第 2 阶正式化：`error_message` 旁边补 `error_code`，新增 `sha256`、`text_char_count`、`parser_version`。
+        时间为 RFC 3339 UTC、毫秒 3 位、以 `Z` 结尾（裁定 v1）。
+      required: [id, title, original_filename, mime_type, size_bytes, sha256, status, chunk_count, created_at, updated_at]
       properties:
         id:
           type: string
@@ -819,17 +935,36 @@ components:
         size_bytes:
           type: integer
           format: int64
+        sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: 原文件内容哈希，用于去重与完整性校验
         status:
-          type: string
-          enum: [uploaded, parsing, ready, failed]
-        error_message:
-          type: string
-          nullable: true
+          $ref: '#/components/schemas/DocumentStatus'
         page_count:
           type: integer
           nullable: true
         chunk_count:
           type: integer
+          minimum: 0
+        text_char_count:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: 规范化纯文本的字符数；`ready` 后非空，片段区间不得越界
+        parser_version:
+          type: string
+          nullable: true
+          description: 解析器版本，便于失败归因与重解析
+        error_code:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/ParseErrorCode'
+        error_message:
+          type: string
+          nullable: true
+          maxLength: 500
+          description: 已脱敏的失败摘要，不含堆栈与文件路径
         created_at:
           type: string
           format: date-time
@@ -848,10 +983,90 @@ components:
         meta:
           $ref: '#/components/schemas/PageMeta'
 
+    DocumentUploadResult:
+      type: object
+      description: 上传结果。`deduplicated=true` 表示命中同用户同内容去重，未新建记录
+      required: [document, deduplicated]
+      properties:
+        document:
+          $ref: '#/components/schemas/Document'
+        deduplicated:
+          type: boolean
+
+    ParseError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          $ref: '#/components/schemas/ParseErrorCode'
+        message:
+          type: string
+          maxLength: 500
+
+    ParseProgress:
+      type: object
+      required: [attempts]
+      properties:
+        attempts:
+          type: integer
+          minimum: 0
+          description: 已尝试解析次数（含失败重试）
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+        parser_version:
+          type: string
+          nullable: true
+        error:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/ParseError'
+
+    DocumentStatusPayload:
+      type: object
+      description: 解析状态轮询结果，同时承担单份资料详情职责
+      required: [document_id, status, chunk_count, parse, created_at, updated_at]
+      properties:
+        document_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          maxLength: 200
+        status:
+          $ref: '#/components/schemas/DocumentStatus'
+        size_bytes:
+          type: integer
+          format: int64
+        chunk_count:
+          type: integer
+          minimum: 0
+        page_count:
+          type: integer
+          nullable: true
+        text_char_count:
+          type: integer
+          nullable: true
+        parse:
+          $ref: '#/components/schemas/ParseProgress'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
     DocumentChunk:
       type: object
-      description: 资料切片（骨架字段）
-      required: [id, document_id, seq, content, char_count]
+      description: |
+        资料片段。**不变量**：`content == text[char_start:char_end]`（0 基、半开区间，按 Unicode 码点索引），
+        且 `char_count == char_end - char_start`。片段不跨页（`page_from == page_to`；无分页概念的资料两者为 null）。
+      required: [id, document_id, seq, content, char_count, char_start, char_end]
       properties:
         id:
           type: string
@@ -862,10 +1077,19 @@ components:
         seq:
           type: integer
           minimum: 0
+          description: 文档内顺序，从 0 连续递增
         content:
           type: string
+          maxLength: 800
         char_count:
           type: integer
+          minimum: 1
+        char_start:
+          type: integer
+          minimum: 0
+        char_end:
+          type: integer
+          minimum: 1
         page_from:
           type: integer
           nullable: true
@@ -873,16 +1097,77 @@ components:
           type: integer
           nullable: true
 
-    ChunkPage:
+    ChunkHit:
+      description: 检索命中项，在片段基础上补资料标题，省去前端二次查询
+      allOf:
+        - $ref: '#/components/schemas/DocumentChunk'
+        - type: object
+          required: [document_title]
+          properties:
+            document_title:
+              type: string
+              maxLength: 200
+
+    ChunkSearchPage:
       type: object
       required: [items, meta]
       properties:
         items:
           type: array
           items:
-            $ref: '#/components/schemas/DocumentChunk'
+            $ref: '#/components/schemas/ChunkHit'
         meta:
-          $ref: '#/components/schemas/PageMeta'
+          allOf:
+            - $ref: '#/components/schemas/PageMeta'
+            - type: object
+              required: [took_ms]
+              properties:
+                took_ms:
+                  type: integer
+                  minimum: 0
+
+    DeletionManifest:
+      type: object
+      description: 删除清单。数字为本次实际删除/影响的行数，便于前端确认与测试断言
+      required: [document_id, deleted_at, counts, files]
+      properties:
+        document_id:
+          type: string
+          format: uuid
+        deleted_at:
+          type: string
+          format: date-time
+        counts:
+          type: object
+          required: [chunks, review_items, proficiency_snapshots, memories_detached]
+          properties:
+            chunks:
+              type: integer
+              minimum: 0
+            review_items:
+              type: integer
+              minimum: 0
+            proficiency_snapshots:
+              type: integer
+              minimum: 0
+            memories_detached:
+              type: integer
+              minimum: 0
+              description: 来源被断开并写入 `source_deleted_at` 的记忆条数（记忆本身保留）
+        files:
+          type: object
+          required: [removed, cleanup_pending]
+          properties:
+            removed:
+              type: integer
+              minimum: 0
+            cleanup_pending:
+              type: boolean
+              description: 为 true 表示文件删除失败已进入重试任务，数据库删除已生效
+        warnings:
+          type: array
+          items:
+            type: string
 
     MemoryKind:
       type: string
