@@ -1,0 +1,9 @@
+# 运行时依赖（外层版本区间，便于后续锁定）
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+# SQLAlchemy 2.x 同步 ORM + psycopg3 驱动
+SQLAlchemy>=2.0,<2.1
+psycopg[binary]>=3.1,<4.0
+alembic>=1.13,<2.0
+# 环境变量配置
+pydantic-settings>=2.4,<3.0
